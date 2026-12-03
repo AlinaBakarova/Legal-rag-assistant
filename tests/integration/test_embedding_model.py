@@ -51,6 +51,9 @@ def test_real_local_model_russian_embeddings():
     from legal_workspace.retrieval.embeddings import get_embedder
 
     model = get_embedder(Settings().data_dir)
+    backend_limit = model.model.model.tokenizer.truncation["max_length"]
+    assert model.max_tokens == backend_limit
+    assert model.token_count("текст") == len(model.tokenizer.encode("текст").ids)
     vectors = model.embed(
         [
             "Как перечислить деньги за выполненную работу?",

@@ -76,6 +76,7 @@ Worker(database,settings).run()
             expect(page.get_by_text("Срок оплаты составляет 17 дней.", exact=True)).to_be_visible(
                 timeout=15000
             )
+            expect(page.get_by_text("По документам", exact=True)).to_be_visible()
             page.get_by_role("button", name="Источник: Договор.txt", exact=True).click()
             expect(page.get_by_role("link", name="Открыть оригинал", exact=True)).to_be_visible()
             page.get_by_role("button", name="Закрыть", exact=True).click()
@@ -110,6 +111,11 @@ Worker(database,settings).run()
                 timeout=10000
             )
             expect(page.get_by_text("Срок оплаты составляет 17 дней.", exact=True)).to_have_count(0)
+            page.get_by_role("button", name="Новый диалог", exact=True).click()
+            question.fill("На какие вопросы ты умеешь отвечать?")
+            question.press("Enter")
+            expect(page.get_by_text("Помощь ассистента", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Источник: Договор.txt")).to_have_count(0)
             assert not errors
             browser.close()
     finally:

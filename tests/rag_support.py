@@ -3,17 +3,24 @@
 import json
 
 from legal_workspace.llm.ollama import Completion
+from legal_workspace.rag.router import fallback_plan
 
 
 class MockLLM:
     def __init__(self, *, hook=None, invalid=False, refuse=False, review=False):
         self.calls = []
+        self.route_calls = []
         self.hook = hook
         self.invalid = invalid
         self.refuse = refuse
         self.reject_review = review
 
     def complete(self, messages, schema, *, max_tokens, timeout_seconds=None):
+        if schema["title"] == "RoutePlan":
+            self.route_calls.append(messages)
+            payload = json.loads(messages[1]["content"])
+            question = payload.get("contextual_query", payload["question"])
+            return Completion(fallback_plan(question).model_dump_json(), 100, 50, 1000000)
         self.calls.append((messages, schema))
         if self.hook:
             self.hook(len(self.calls))

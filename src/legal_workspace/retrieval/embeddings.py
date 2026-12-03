@@ -92,7 +92,6 @@ def prepare_model(data_dir: Path) -> dict:
 
 class LocalEmbedder:
     dimension = 384
-    max_tokens = 512
 
     def __init__(self, data_dir: Path, threads: int = 2):
         path = model_path(data_dir)
@@ -105,6 +104,13 @@ class LocalEmbedder:
                 {"manifest": manifest, "backend": version("fastembed")}, sort_keys=True
             ).encode()
         ).hexdigest()
+        # FastEmbed enables truncation using the smaller of these two settings.
+        tokenizer_config = json.loads((path / "tokenizer_config.json").read_text())
+        self.max_tokens = min(
+            int(tokenizer_config[key])
+            for key in ("max_length", "model_max_length")
+            if key in tokenizer_config
+        )
         self.tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
         self.tokenizer.no_truncation()
         self.tokenizer.no_padding()
@@ -118,7 +124,7 @@ class LocalEmbedder:
         self.lock = Lock()
 
     def token_count(self, text: str) -> int:
-        return len(self.tokenizer.encode(text).ids)
+        return len(self.tokenizer.encode(text, add_special_tokens=True).ids)
 
     def embed(self, texts: list[str]) -> np.ndarray:
         if any(self.token_count(text) > self.max_tokens for text in texts):

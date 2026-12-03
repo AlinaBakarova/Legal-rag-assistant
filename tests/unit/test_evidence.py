@@ -42,3 +42,28 @@ def test_independent_question_does_not_inherit_previous_topic():
     assert "штраф" in retrieval_query("А если оплатить позже?", history)
     assert article_key("Статья 3.5. Административный штраф") == "3.5"
     assert article_key("Глава 3. Общие положения") is None
+
+
+def test_strict_monetary_threshold_matches_russian_word_forms_and_ranges():
+    from legal_workspace.retrieval.evidence import matches_money, numeric_constraint
+
+    threshold = numeric_constraint("Перечисли штрафы больше 10 000 рублей")
+    assert threshold == ("больше", 10_000)
+    assert matches_money("наложение штрафа в размере сорока пяти тысяч рублей", threshold)
+    assert matches_money("штраф от пяти тысяч до двадцати тысяч рублей", threshold)
+    assert not matches_money("штраф от пяти тысяч до десяти тысяч рублей", threshold)
+    assert not matches_money("штраф 10 000 рублей", threshold)
+    assert not matches_money("штраф 1 500 рублей", threshold)
+
+
+def test_sanction_paragraph_alone_does_not_identify_the_offence():
+    from legal_workspace.retrieval.evidence import quotes_offence
+
+    assert not quotes_offence(
+        "влечет наложение административного штрафа на должностных лиц, "
+        "ответственных за эксплуатацию транспортных средств, - от пятнадцати тысяч рублей"
+    )
+    assert quotes_offence(
+        "3. Установка на транспортном средстве заведомо подложных государственных "
+        "регистрационных знаков"
+    )

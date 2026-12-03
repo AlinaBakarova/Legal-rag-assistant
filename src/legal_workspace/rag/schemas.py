@@ -4,7 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field
 class CitationDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_id: str = Field(pattern=r"^S\d+$")
-    quote: str = Field(min_length=10, max_length=350)
+    quote: str = Field(min_length=8, max_length=350)
 
 
 class ClaimDraft(BaseModel):
@@ -16,11 +16,16 @@ class ClaimDraft(BaseModel):
 class AnswerDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
     sufficient: bool
-    claims: list[ClaimDraft] = Field(max_length=3)
+    claims: list[ClaimDraft] = Field(max_length=8)
     limitations: list[str] = Field(max_length=4)
 
 
 class SupportReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
     supported: bool
-    unsupported_claims: list[int] = Field(max_length=3)
+    unsupported_claims: list[int] = Field(max_length=8)
+
+
+class GeneralAnswer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=2500)

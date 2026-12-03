@@ -18,6 +18,7 @@ from legal_workspace.persistence.models import (
     Job,
 )
 from legal_workspace.rag.service import ChatService
+from legal_workspace.retrieval.embeddings import SearchError
 from legal_workspace.retrieval.service import SearchService
 
 TEXT = "СИНТЕТИЧЕСКИЙ ПРИМЕР. НЕ ЗАКОН.\nСтатья 1. Срок оплаты\nСрок оплаты составляет 17 дней."
@@ -56,7 +57,7 @@ def test_answer_exact_citations_and_persistence(rag, settings):
     response = messages[-1]
     assert response["status"] == "completed"
     assert "17 дней" in response["content"]
-    assert response["usage"]["calls"] == 2
+    assert response["usage"]["calls"] == 3
     assert len(llm.calls) == 2
     citation = response["citations"][0]
     assert citation["quote"] == "Срок оплаты составляет 17 дней."
@@ -351,6 +352,8 @@ def test_fabricated_quote_is_logged_for_diagnostics_but_not_published(rag, caplo
         def complete(self, *args, **kwargs):
             result = super().complete(*args, **kwargs)
             data = json.loads(result.content)
+            if "claims" not in data:
+                return result
             data["claims"][0]["citations"][0]["quote"] = marker
             return Completion(json.dumps(data, ensure_ascii=False))
 
@@ -359,7 +362,9 @@ def test_fabricated_quote_is_logged_for_diagnostics_but_not_published(rag, caplo
     session, _, result = answer(chat)
     assert result["status"] == "failed"
     events = trace_events(caplog)
-    assert marker in next(e["response"] for e in events if e["event"] == "llm_response")
+    assert marker in next(
+        e["response"] for e in events if e["event"] == "llm_response" and e["stage"] == "generation"
+    )
     assert any(
         e["event"] == "answer_rejected" and e["stage"] == "citation_validation" for e in events
     )
@@ -398,7 +403,7 @@ def test_citation_offset_inside_long_span(rag, settings):
     assert content[citation["start"] : citation["end"]] == citation["quote"]
 
 
-def test_upgrade_from_stage_three_preserves_ready_index(settings):
+def test_upgrade_preserves_then_replaces_legacy_index(settings):
     from pathlib import Path
 
     import numpy as np
@@ -407,7 +412,7 @@ def test_upgrade_from_stage_three_preserves_ready_index(settings):
 
     from legal_workspace.persistence import database as database_module
     from legal_workspace.persistence.database import Database
-    from legal_workspace.persistence.models import Chunk, Document, SourceSpan
+    from legal_workspace.persistence.models import ChatSession, Chunk, Document, SourceSpan
     from legal_workspace.retrieval.chunking import normalize
 
     settings.data_dir.mkdir(parents=True)
@@ -418,13 +423,15 @@ def test_upgrade_from_stage_three_preserves_ready_index(settings):
     )
     search = SearchService(db, FixedEmbedder())
     doc_id, generation, revision = "a" * 32, "b" * 32, "c" * 32
+    session_id, reply_id, citation_id = "1" * 32, "2" * 32, "3" * 32
+    quote = "Неустойка за просрочку."
     vector = np.asarray(
         FixedEmbedder().embed(["Неустойка за просрочку."])[0], dtype="<f4"
     ).tobytes()
     try:
         with db.engine.begin() as connection:
             config.attributes["connection"] = connection
-            command.upgrade(config, "0003_search")
+            command.upgrade(config, "0004_chat")
             connection.execute(
                 Document.__table__.insert().values(
                     id=doc_id,
@@ -456,7 +463,7 @@ def test_upgrade_from_stage_three_preserves_ready_index(settings):
                     id=generation,
                     document_id=doc_id,
                     text_revision=revision,
-                    fingerprint=search.fingerprint,
+                    fingerprint="legacy-fingerprint",
                     dimension=5,
                     state="ready",
                     job_id="f" * 32,
@@ -478,6 +485,34 @@ def test_upgrade_from_stage_three_preserves_ready_index(settings):
                     embedding=vector,
                 )
             )
+            connection.execute(
+                ChatSession.__table__.insert().values(
+                    id=session_id, title="Старый чат", created_at=1
+                )
+            )
+            # The old schema had no route column.
+            connection.exec_driver_sql(
+                "INSERT INTO chat_messages "
+                "(id, session_id, ordinal, role, content, status, usage, created_at) "
+                "VALUES (?, ?, 0, 'assistant', ?, 'completed', '{}', 1)",
+                (reply_id, session_id, json.dumps([quote], ensure_ascii=False)),
+            )
+            connection.execute(
+                ChatCitation.__table__.insert().values(
+                    id=citation_id,
+                    message_id=reply_id,
+                    document_id=doc_id,
+                    text_revision=revision,
+                    span_id=7,
+                    start=0,
+                    end=len(quote),
+                    quote=quote,
+                    locator={"type": "line", "line": 1},
+                    title="legacy.txt",
+                    heading="",
+                    claim_ordinal=0,
+                )
+            )
         db.initialize()
         with db.engine.connect() as connection:
             assert (
@@ -485,7 +520,19 @@ def test_upgrade_from_stage_three_preserves_ready_index(settings):
                 == generation
             )
             assert connection.scalar(select(Chunk.embedding).where(Chunk.id == 12)) == vector
-        assert search.search("неустойки", mode="lexical")[0]["id"] == 12
+        with pytest.raises(SearchError, match="index_not_ready"):
+            search.search("неустойки", mode="lexical")
+        assert search.schedule_missing() == 1
+        queue = JobQueue(db)
+        claim = queue.claim("migrated-index", 120)
+        queue.finish(claim, search.process(claim))
+        item = search.search("неустойки", mode="lexical")[0]
+        assert item["document_id"] == doc_id
+        assert item["span_id"] == 7
+        assert item["generation_id"] != generation
+        chat = ChatService(db, search=search)
+        assert chat.messages(session_id)[0]["route"] == "RESOURCE"
+        assert chat.citation(citation_id)["quote"] == quote
     finally:
         db.close()
 
@@ -525,10 +572,10 @@ def test_rag_logs_retrieved_selected_ids_tokens_and_all_model_responses(rag, cap
     assert set(selected["selected_chunk_ids"]).issubset(candidates["candidate_chunk_ids"])
     assert set(selected["source_map"].values()) == set(selected["selected_chunk_ids"])
     responses = [e for e in events if e["event"] == "llm_response"]
-    assert [e["stage"] for e in responses] == ["generation", "verification"]
+    assert [e["stage"] for e in responses] == ["routing", "generation", "verification"]
     assert all(e["prompt_eval_count"] == 100 and e["eval_count"] == 50 for e in responses)
-    assert json.loads(responses[0]["response"])["claims"]
-    assert json.loads(responses[1]["response"])["supported"] is True
+    assert json.loads(responses[1]["response"])["claims"]
+    assert json.loads(responses[2]["response"])["supported"] is True
     assert all(e["message_id"] == reply for e in events)
     assert len({e["job_id"] for e in events}) == 1
     assert all(e["question_id"] == chat.messages(session)[0]["id"] for e in events)
@@ -557,7 +604,7 @@ def test_logs_distinguish_no_sources_from_model_abstention(rag, caplog, monkeypa
     assert event["reason"] == ("no_sources" if no_sources else "model_insufficient")
     assert event["stage"] == ("retrieval" if no_sources else "generation")
     responses = [e for e in trace_events(caplog) if e["event"] == "llm_response"]
-    assert len(responses) == (0 if no_sources else 1)
+    assert len(responses) == (1 if no_sources else 2)
     assert chat.messages(session)[-1]["status"] == "insufficient"
 
 
@@ -585,7 +632,7 @@ def test_repair_logs_initial_invalid_format_and_correlated_attempts(rag, caplog)
     class BadFormatOnce(MockLLM):
         def complete(self, *args, **kwargs):
             result = super().complete(*args, **kwargs)
-            if len(self.calls) == 1:
+            if len(self.calls) == 1 and "sources" in json.loads(args[0][1]["content"]):
                 return Completion("Неверный формат\nВторая строка", 20, 8)
             return result
 
@@ -597,8 +644,8 @@ def test_repair_logs_initial_invalid_format_and_correlated_attempts(rag, caplog)
     assert rejected["stage"] == "answer_format"
     assert rejected["reason"] == "invalid_answer_format" and rejected["retrying"]
     responses = [e for e in events if e["event"] == "llm_response"]
-    assert [e["stage"] for e in responses] == ["generation", "repair", "verification"]
-    assert responses[0]["response"] == "Неверный формат\nВторая строка"
+    assert [e["stage"] for e in responses] == ["routing", "generation", "repair", "verification"]
+    assert responses[1]["response"] == "Неверный формат\nВторая строка"
     assert chat.messages(session)[-1]["status"] == "completed"
 
 
@@ -633,7 +680,7 @@ def test_article_continuations_follow_all_anchors(rag, caplog, monkeypatch):
     answer(chat)
     event = next(e for e in trace_events(caplog) if e["event"] == "context_candidates")
     assert second["id"] not in event["added_neighbour_chunk_ids"]
-    assert event["expansion"] == "article_regions_anchors_first"
+    assert event["expansion"] == "parent_child"
     assert event["candidate_chunk_ids"][:2] == [first["id"], second["id"]]
     assert len(event["candidate_chunk_ids"]) == len(set(event["candidate_chunk_ids"]))
 
@@ -657,12 +704,10 @@ def test_cli_worker_persists_trace_in_configured_data_directory(rag, monkeypatch
     assert events and all(e["message_id"] == reply for e in events)
     assert events[-1]["event"] == "answer_finished"
     assert events[-1]["status"] == "completed"
-    assert len([e for e in events if e["event"] == "llm_response"]) == 2
+    assert len([e for e in events if e["event"] == "llm_response"]) == 3
 
 
-def test_retrieval_failure_logs_stage_before_any_llm_request(rag, caplog, monkeypatch):
-    from legal_workspace.retrieval.embeddings import SearchError
-
+def test_retrieval_failure_logs_stage_before_generation(rag, caplog, monkeypatch):
     chat, _, _ = rag
 
     def broken(*_args, **_kwargs):
@@ -675,7 +720,7 @@ def test_retrieval_failure_logs_stage_before_any_llm_request(rag, caplog, monkey
     assert events[-1]["event"] == "answer_failed"
     assert events[-1]["stage"] == "retrieval"
     assert events[-1]["reason"] == "index_not_ready"
-    assert not any(e["event"] == "llm_request" for e in events)
+    assert [e["stage"] for e in events if e["event"] == "llm_request"] == ["routing"]
 
 
 def test_definition_survives_many_structural_hits_and_history(rag, settings, caplog):
@@ -716,22 +761,21 @@ def test_definition_survives_many_structural_hits_and_history(rag, settings, cap
         before = connection.execute(select(Chunk.id, Chunk.embedding).order_by(Chunk.id)).all()
     caplog.set_level(logging.INFO, logger="legal_workspace.rag.trace")
     question = "Что такое административный штраф по КоАП РФ?"
-    sources = chat._context_sources(
+    sources, _partial = chat._context_sources(
         question, None, [{"role": "user", "content": "Другая тема про сроки оплаты"}]
     )
-    assert sources and any(definition in s["chunk_ids"] for s in sources[:8])
+    assert sources and any(definition == s["id"] for s in sources[:8])
     assert "денежным взысканием" in sources[0]["text"]
     session, _, _ = answer(chat, question)
     response = chat.messages(session)[-1]
     assert response["status"] == "completed"
     assert response["citations"][0]["document_id"] == doc
     ranking = next(e for e in trace_events(caplog) if e["event"] == "retrieval_ranking")
-    assert ranking["structural_count"] >= 89
+    assert not any(s["heading"].startswith("Глава") for s in sources)
     assert definition in ranking["selected_chunk_ids"][:8]
     from legal_workspace.retrieval.diagnostics import diagnose
 
     report = diagnose(chat.settings, question, definition, embedder=FixedEmbedder())
-    assert report["target"]["in_legacy_top8"] is False
     assert definition in report["evidence_top20_ids"][:8]
     with chat.db.engine.connect() as connection:
         assert (
@@ -758,11 +802,11 @@ def test_long_article_context_preserves_continuations_and_exact_citation_ranges(
     queue = JobQueue(chat.db)
     claim = queue.claim("index", 120)
     queue.finish(claim, chat.search.process(claim))
-    sources = chat._context_sources("Объясни тестовое правило статьи 7", [doc], [])
+    sources, _partial = chat._context_sources("Объясни тестовое правило статьи 7", [doc], [])
     article = [s for s in sources if s["heading"].startswith("Статья 7.")]
     assert any("Исключение:" in s["text"] for s in article)
     assert all("НЕ ПРИСОЕДИНЯТЬ" not in s["text"] for s in article)
-    assert len({s["span_id"] for s in article}) > 4
+    assert len({r["span_id"] for s in article for r in s["segments"]}) > 4
     with chat.db.engine.connect() as connection:
         for s in article:
             assert connection.scalar(select(Chunk.id).where(Chunk.id == s["id"])) is not None

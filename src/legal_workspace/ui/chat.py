@@ -187,6 +187,13 @@ def chat_panel(database):
                     with ui.column().classes(f"chat-message {style}"):
                         if message["role"] != "user":
                             ui.label("Legal AI").classes("font-medium text-sm text-primary")
+                        route_label = {
+                            "RESOURCE": "По документам",
+                            "LLM": "Общие знания ИИ",
+                            "ASSISTANT": "Помощь ассистента",
+                        }.get(message.get("route"))
+                        if route_label:
+                            ui.label(route_label).classes("text-xs muted")
                         status = message["status"]
                         if message["role"] == "user":
                             ui.label(message["content"]).classes(
@@ -219,7 +226,18 @@ def chat_panel(database):
                                 ui.label("Некоторые документы ещё недоступны для поиска.").classes(
                                     "text-xs text-amber-900"
                                 )
-                            ui.label("Применимость норм требует проверки.").classes("text-xs muted")
+                            if message.get("route") == "LLM":
+                                ui.label("Ответ не проверен по загруженным документам.").classes(
+                                    "text-xs muted"
+                                )
+                            elif message.get("route") in {None, "RESOURCE"}:
+                                if message["usage"].get("enumeration_incomplete"):
+                                    ui.label("Список может быть неполным.").classes(
+                                        "text-xs text-amber-900"
+                                    )
+                                ui.label("Применимость норм требует проверки.").classes(
+                                    "text-xs muted"
+                                )
                         elif status == "insufficient":
                             ui.label(message["content"]).classes("text-sm muted")
                         elif status in {"queued", "running"}:

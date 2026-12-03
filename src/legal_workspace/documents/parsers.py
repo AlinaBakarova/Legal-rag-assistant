@@ -2,6 +2,7 @@
 
 import io
 import logging
+import re
 import traceback
 import zipfile
 from collections.abc import Callable
@@ -116,10 +117,13 @@ def extract(
             for block in document.element.body:
                 if block.tag == qn("w:p"):
                     paragraph += 1
-                    result.add(
-                        Paragraph(block, document).text,
-                        {"type": "paragraph", "paragraph": paragraph},
-                    )
+                    entry = Paragraph(block, document)
+                    locator = {"type": "paragraph", "paragraph": paragraph}
+                    style = entry.style.name if entry.style else ""
+                    heading = re.fullmatch(r"(?:Heading|Заголовок) ([1-9])", style or "", re.I)
+                    if heading:
+                        locator["heading_level"] = int(heading[1])
+                    result.add(entry.text, locator)
                 elif block.tag == qn("w:tbl"):
                     table_number += 1
                     table = Table(block, document)

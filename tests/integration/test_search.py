@@ -10,7 +10,7 @@ from legal_workspace.jobs.queue import JobQueue
 from legal_workspace.jobs.worker import Worker
 from legal_workspace.persistence.database import Database
 from legal_workspace.persistence.models import Chunk, Document, IndexGeneration, Job, SourceSpan
-from legal_workspace.retrieval.chunking import chunk_span, normalize
+from legal_workspace.retrieval.chunking import chunk_document, normalize
 from legal_workspace.retrieval.embeddings import SearchError
 from legal_workspace.retrieval.service import SearchService
 
@@ -38,13 +38,15 @@ def test_chunk_offsets_and_headings():
         + "Предложение об оплате. " * 100
         + "\nСтатья 2. Другой раздел\nКонфиденциальность."
     )
-    pieces = list(chunk_span({"id": 5, "text": value}, "", FixedEmbedder()))
+    embedder = FixedEmbedder()
+    pieces = list(chunk_document([{"id": 5, "text": value, "start": 0}], embedder))
     assert len(pieces) > 2
-    assert all(value[p.start : p.end] == p.text for p in pieces)
     assert pieces[-1].heading.startswith("Статья 2.")
-    assert all(len(p.text) <= 900 for p in pieces)
-    covered = set().union(*(set(range(p.start, p.end)) for p in pieces))
-    assert len(covered) == len(value)
+    assert all(embedder.token_count(p.embedding_text) <= 120 for p in pieces)
+    assert len({p.parent_key for p in pieces if p.article == "1"}) == 1
+    covered = [i for p in pieces for r in p.ranges for i in range(r["start"], r["end"])]
+    assert covered == sorted(set(covered))
+    assert "".join(value[i] for i in covered).strip().endswith("Конфиденциальность.")
 
 
 def test_russian_morphology_and_numeric_references():
@@ -359,3 +361,35 @@ def test_pending_index_is_not_a_negative_search_result(database, settings):
         )
         client.delete(f"/api/documents/{doc_id}")
         assert client.post("/api/search", json={"query": "неустойка"}).json() == []
+
+
+def test_docx_style_headings_and_contract_clauses_form_structure():
+    spans = [
+        {"id": 1, "start": 0, "text": "Условия оплаты", "locator": {"heading_level": 1}},
+        {"id": 2, "start": 14, "text": "Срок оплаты определяется приложением."},
+        {"id": 3, "start": 53, "text": "2.1 Оплата производится по счету."},
+        {"id": 4, "start": 88, "text": "2.2 Счет направляется по почте."},
+    ]
+    pieces = list(chunk_document(spans, FixedEmbedder()))
+    assert [p.heading for p in pieces] == ["Условия оплаты", "Пункт 2.1", "Пункт 2.2"]
+    assert all(len(p.ranges) == 1 for p in pieces)
+    assert pieces[1].structure["points"] == ["2.1"]
+    assert pieces[1].ranges[0]["document_start"] == 53
+
+
+def test_very_long_word_never_exceeds_actual_embedding_budget():
+    class CharacterEmbedder(FixedEmbedder):
+        max_tokens = 128
+
+        def token_count(self, text):
+            return len(text) + 2
+
+    model = CharacterEmbedder()
+    word = "я" * 410
+    heading = "Статья 1. Синтетический пример"
+    text = heading + "\n" + word
+    chunks = list(chunk_document([{"id": 1, "start": 100, "text": text}], model))
+    assert all(model.token_count(p.embedding_text) <= 120 for p in chunks)
+    assert "".join(p.text for p in chunks) == word
+    assert len({p.parent_key for p in chunks}) == 1
+    assert chunks[-1].ranges[-1]["document_end"] == 100 + len(text)

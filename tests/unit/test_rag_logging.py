@@ -23,7 +23,11 @@ def test_context_accepts_more_than_four_sources_without_excerpts(caplog):
     caplog.set_level(logging.INFO, logger=logger.name)
     sources = [source(i, "Синтетический текст без юридических утверждений.") for i in range(1, 9)]
     _, contexts = build_context(
-        Settings(_env_file=None), "Вопрос", [], sources, trace=RagTrace("m", "j")
+        Settings(_env_file=None, rag_fact_source_tokens=2500),
+        "Вопрос",
+        [],
+        sources,
+        trace=RagTrace("m", "j"),
     )
     event = events(caplog)[-1]
     assert event["candidate_chunk_ids"] == list(range(1, 9))
@@ -133,33 +137,36 @@ def test_jsonl_file_survives_restart_escapes_control_characters_and_rotates(tmp_
     assert json.loads(path.read_text().splitlines()[-1])["message_id"] == "last"
 
 
-def test_budget_uses_whole_paragraph_fallback_and_marks_partial_article(caplog):
+def test_budget_marks_dropped_continuation(caplog):
     caplog.set_level(logging.INFO, logger=logger.name)
-    small = dict(
-        source(1, "Тестовое правило действует при выполнении тестового условия."),
-        heading="Статья 7. Тест",
-        end=60,
-        context_partial=True,
-    )
-    large = dict(
-        source(1, "Очень длинная синтетическая статья. " * 2000),
-        heading="Статья 7. Тест",
-        fallback=small,
-    )
-    _, contexts = build_context(
-        Settings(_env_file=None), "Вопрос", [], [large], trace=RagTrace("m", "j")
-    )
-    assert contexts["S1"]["text"] == small["text"]
-    assert contexts["S1"]["context_partial"] is True
-    assert events(caplog)[-1]["trimmed"][0]["reason"] == "paragraph_boundary"
-
-
-def test_budget_marks_missing_continuation_instead_of_claiming_complete_article():
     first = dict(
         source(1, "Синтетическое правило действует при выполнении условия."),
         heading="Статья 7. Тест",
     )
     continuation = dict(source(2, "Синтетические исключения. " * 2000), heading="Статья 7. Тест")
-    _, contexts = build_context(Settings(_env_file=None), "Вопрос", [], [first, continuation])
+    _, contexts = build_context(
+        Settings(_env_file=None), "Вопрос", [], [first, continuation], trace=RagTrace("m", "j")
+    )
     assert list(contexts) == ["S1"]
-    assert contexts["S1"]["context_partial"] is True
+    assert events(caplog)[-1]["dropped"] == [{"chunk_id": 2, "reason": "context_budget"}]
+
+
+def test_each_resource_intent_uses_its_own_source_budget():
+    settings = Settings(
+        _env_file=None,
+        rag_fact_source_tokens=256,
+        rag_enumeration_source_tokens=1000,
+    )
+    sources = [source(i, "Синтетический текст без юридических утверждений.") for i in range(6)]
+    _, fact = build_context(settings, "Вопрос", [], sources, intent="FACT")
+    _, enumeration = build_context(settings, "Вопрос", [], sources, intent="ENUMERATION")
+    assert len(fact) == 1
+    assert len(enumeration) == len(sources)
+
+
+def test_structured_answer_sizes_respect_output_budget():
+    from legal_workspace.rag.pipeline import answer_schema
+
+    assert answer_schema("ENUMERATION")["properties"]["claims"]["maxItems"] == 8
+    assert answer_schema("ANALYSIS", output_tokens=384)["properties"]["claims"]["maxItems"] == 2
+    assert answer_schema("FACT", definition=True)["properties"]["claims"]["maxItems"] == 1

@@ -118,7 +118,12 @@ class IndexGeneration(Base):
 
 class Chunk(Base):
     __tablename__ = "chunks"
-    __table_args__ = (sa.UniqueConstraint("generation_id", "ordinal"),)
+    __table_args__ = (
+        sa.UniqueConstraint("generation_id", "ordinal"),
+        sa.Index("ix_chunks_parent", "generation_id", "parent_key", "ordinal"),
+        sa.Index("ix_chunks_chapter", "generation_id", "chapter", "ordinal"),
+        sa.Index("ix_chunks_article", "generation_id", "article", "ordinal"),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     generation_id: Mapped[str] = mapped_column(
         sa.ForeignKey("index_generations.id", ondelete="CASCADE"), index=True
@@ -130,6 +135,11 @@ class Chunk(Base):
     text: Mapped[str] = mapped_column(sa.Text)
     heading: Mapped[str] = mapped_column(sa.Text)
     terms: Mapped[str] = mapped_column(sa.Text)
+    parent_key: Mapped[int | None] = mapped_column(Integer)
+    chapter: Mapped[str | None] = mapped_column(String(24))
+    article: Mapped[str | None] = mapped_column(String(24))
+    structure: Mapped[dict | None] = mapped_column(JSON)
+    ranges: Mapped[list | None] = mapped_column(JSON)
     embedding: Mapped[bytes] = mapped_column(sa.LargeBinary)
 
 
@@ -152,6 +162,7 @@ class ChatMessage(Base):
     status: Mapped[str] = mapped_column(String(20))
     reply_to: Mapped[str | None] = mapped_column(String(32), nullable=True)
     scope: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    route: Mapped[str | None] = mapped_column(String(16))
     model: Mapped[str | None] = mapped_column(String(120), nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
     usage: Mapped[dict] = mapped_column(JSON)
