@@ -20,6 +20,30 @@ class AnswerDraft(BaseModel):
     limitations: list[str] = Field(max_length=4)
 
 
+class EnumerationClaimDraft(ClaimDraft):
+    citations: list[CitationDraft] = Field(min_length=1, max_length=4)
+
+
+class EnumerationDraft(AnswerDraft):
+    claims: list[EnumerationClaimDraft] = Field(max_length=8)
+
+
+class EnumerationClaimReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ordinal: int = Field(ge=0, lt=8)
+    responsive: bool
+    linked: bool
+    offence: int | None = Field(ge=0, lt=4)
+    conditions: int | None = Field(ge=0, lt=4)
+    subject: int | None = Field(ge=0, lt=4)
+    amount: int | None = Field(ge=0, lt=4)
+
+
+class EnumerationReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reviews: list[EnumerationClaimReview] = Field(max_length=8)
+
+
 class SupportReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
     supported: bool

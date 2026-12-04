@@ -268,8 +268,17 @@ SANCTION_START = re.compile(
     r"\b(?:влеч[её]т|налагается\s+штраф|штраф\s+в\s+размере|составляет)\b", re.I
 )
 
+SANCTION_FRAGMENT = re.compile(
+    r"^\s*(?:(?:на|для)\s+(?:граждан\w*|должностн\w*\s+лиц\w*|"
+    r"юридическ\w*\s+лиц\w*|физическ\w*\s+лиц\w*)"
+    r"|(?:административн\w*\s+)?штраф\w*|в\s+размере)\b",
+    re.I,
+)
+
 
 def quotes_offence(quote):
+    if SANCTION_FRAGMENT.match(quote):
+        return False
     sanction = SANCTION_START.search(quote)
     condition = quote[: sanction.start()] if sanction else quote
     return bool(OFFENCE.search(condition)) and len(normalize(condition).split()) >= 3

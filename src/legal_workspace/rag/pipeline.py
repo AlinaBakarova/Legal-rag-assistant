@@ -7,23 +7,17 @@ from pydantic import ValidationError
 
 from legal_workspace.llm.ollama import LLMError
 from legal_workspace.llm.tokens import TokenCounter
+from legal_workspace.rag.citations import validate_citations
+from legal_workspace.rag.enumeration import parse_enumeration, review_enumeration
 from legal_workspace.rag.router import LEGAL
-from legal_workspace.rag.schemas import AnswerDraft, GeneralAnswer, SupportReview
+from legal_workspace.rag.schemas import AnswerDraft, EnumerationDraft, GeneralAnswer, SupportReview
 from legal_workspace.rag.trace import RagTrace
 from legal_workspace.retrieval.chunking import normalize
 from legal_workspace.retrieval.evidence import (
-    ARTICLE_REFERENCE,
-    CHAPTER_REFERENCE,
     MONEY,
     MONEY_TOPIC,
-    amount_value,
-    chapter_references,
-    matches_money,
-    mentions_subject,
-    numeric_constraint,
     penalty_subject_terms,
     query_terms,
-    quotes_offence,
 )
 
 SYSTEM = """Ты помощник по юридическим документам. Отвечай по-русски только на основании
@@ -55,7 +49,8 @@ RESOURCE_TASK = {
     ),
     "ENUMERATION": (
         "Приводи только подтверждённые случаи. Каждое утверждение — отдельный случай. "
-        "Если указан порог, укажи условие, категорию лица и сумму для этого случая. "
+        "Для каждого штрафа укажи состав нарушения, применимые условия, одну категорию "
+        "ответственного лица и её сумму или диапазон. Не умалчивай об исключениях. "
         "Для раздельных фрагментов условия и штрафа приведи две отдельные цитаты. "
         "Копируй непрерывный отрывок, включая исходные слова и знаки препинания. "
         "Различай фиксированную сумму, диапазон и категорию лица. Не объявляй список полным."
@@ -215,7 +210,8 @@ def definition_excerpt(source, question):
 
 
 def answer_schema(intent, *, definition=False, output_tokens=1024):
-    schema = AnswerDraft.model_json_schema()
+    model = EnumerationDraft if intent == "ENUMERATION" else AnswerDraft
+    schema = model.model_json_schema()
     # Reserve room for the JSON envelope and a short citation per claim.
     token_limit = max(1, (output_tokens - 48) // 120)
     schema["properties"]["claims"]["maxItems"] = (
@@ -324,124 +320,6 @@ def build_context(settings, question, history, sources, *, intent="FACT", trace=
     return messages, {entry["source_id"]: s for entry, s in contexts}
 
 
-def locate_quote(source, proposed):
-    locations = source.get("segments") or [
-        {
-            "span_id": source["span_id"],
-            "start": source["start"],
-            "document_start": source["start"],
-            "text_start": 0,
-            "text_end": len(source["text"]),
-            "locator": source["locator"],
-        }
-    ]
-    # Ollama may append a typographical ellipsis. Only the exact source text is published.
-    trimmed = re.sub(r"(?:…|\.\.\.)$", "", proposed).rstrip()
-    for quote in dict.fromkeys((proposed, trimmed)):
-        if len(quote) < 8:
-            continue
-        for match in re.finditer(re.escape(quote), source["text"]):
-            left, right = match.span()
-            covered = [
-                (location, max(left, location["text_start"]), min(right, location["text_end"]))
-                for location in locations
-                if location["text_start"] < right and location["text_end"] > left
-            ]
-            if not covered or covered[0][1] != left or covered[-1][2] != right:
-                continue
-            # The chunk joins source blocks with a newline. Equal offsets prove that
-            # the blocks were contiguous in the canonical text before chunking.
-            offsets = {
-                location["document_start"] - location["text_start"] for location, _, _ in covered
-            }
-            if len(offsets) == 1:
-                return quote, covered
-    raise LLMError("invalid_citations")
-
-
-def validate_citations(draft, sources, *, constraint=None, subject=None):
-    if not draft.sufficient:
-        if draft.claims:
-            raise LLMError("invalid_citations")
-        return []
-    if not draft.claims:
-        raise LLMError("invalid_citations")
-    verified = []
-    for ordinal, claim in enumerate(draft.claims):
-        quotes = []
-        for citation in claim.citations:
-            source = sources.get(citation.source_id)
-            if source is None or not re.search(r"[^\W\d_]", citation.quote):
-                raise LLMError("invalid_citations")
-            quote, ranges = locate_quote(source, citation.quote)
-            citation.quote = quote
-            for location, left, right in ranges:
-                start = location["start"] + left - location["text_start"]
-                verified.append(
-                    {
-                        "claim_ordinal": ordinal,
-                        "document_id": source["document_id"],
-                        "text_revision": source["text_revision"],
-                        "span_id": location["span_id"],
-                        "start": start,
-                        "end": start + right - left,
-                        "quote": source["text"][left:right],
-                        "locator": location["locator"],
-                        "title": source["title"],
-                        "heading": source["heading"],
-                    }
-                )
-            quotes.append(citation.quote)
-        article_ids = {sources[c.source_id].get("article") for c in claim.citations}
-        claim_text = ARTICLE_REFERENCE.sub(
-            lambda match, ids=article_ids: "" if match[1] in ids else match[0], claim.text
-        )
-        chapter_ids = {sources[c.source_id].get("chapter") for c in claim.citations}
-        claim_text = CHAPTER_REFERENCE.sub(
-            lambda match, ids=chapter_ids: (
-                "" if set(chapter_references(match[0])).issubset(ids) else match[0]
-            ),
-            claim_text,
-        )
-        evidence = " ".join(quotes)
-        if subject and not mentions_subject(evidence, subject):
-            raise LLMError("unsupported_answer")
-        if not _numbers(claim_text).issubset(_numbers(evidence)):
-            raise LLMError("unsupported_answer")
-        if constraint:
-            amount_sources = [
-                sources[c.source_id] for c in claim.citations if matches_money(c.quote, constraint)
-            ]
-            condition_sources = [
-                sources[c.source_id] for c in claim.citations if quotes_offence(c.quote)
-            ]
-            if not matches_money(claim_text, constraint) or not any(
-                same_offence(amount, condition)
-                for amount in amount_sources
-                for condition in condition_sources
-            ):
-                raise LLMError("unsupported_answer")
-    return verified
-
-
-def same_offence(amount, condition):
-    parent = (amount["document_id"], amount.get("parent_key"))
-    if parent != (condition["document_id"], condition.get("parent_key")):
-        return False
-    amount_parts = set((amount.get("structure") or {}).get("parts", []))
-    condition_parts = set((condition.get("structure") or {}).get("parts", []))
-    return not (amount_parts and condition_parts) or bool(amount_parts & condition_parts)
-
-
-def _numbers(value):
-    amounts = set()
-    for match in MONEY.finditer(value):
-        for key in ("low", "high"):
-            if match[key]:
-                amounts.add(str(amount_value(match[key])))
-    return amounts | set(re.findall(r"\d+(?:[.,]\d+)*", MONEY.sub("", value)))
-
-
 def general_answer(budget, question):
     messages = [
         {"role": "system", "content": GENERAL_SYSTEM},
@@ -469,6 +347,7 @@ def generate_answer(budget, messages, sources, question, *, intent="FACT"):
         intent, definition=definition, output_tokens=budget.settings.llm_output_tokens
     )
     schema["$defs"]["CitationDraft"]["properties"]["source_id"]["enum"] = list(sources)
+    claim_limit = schema["properties"]["claims"]["maxItems"]
     for attempt in range(2):
         content = budget.call(
             messages,
@@ -479,27 +358,27 @@ def generate_answer(budget, messages, sources, question, *, intent="FACT"):
         try:
             if trace:
                 trace.stage = "answer_format"
+            if intent == "ENUMERATION":
+                draft, raw_claims = parse_enumeration(content, claim_limit)
+                break
             draft = AnswerDraft.model_validate_json(content)
             if definition and any(MONEY.search(claim.text) for claim in draft.claims):
                 raise LLMError("invalid_citations")
-            if len(draft.claims) > schema["properties"]["claims"]["maxItems"]:
+            if len(draft.claims) > claim_limit:
                 raise LLMError("invalid_citations")
             if trace:
                 trace.stage = "citation_validation"
-            constraint = numeric_constraint(question) if intent == "ENUMERATION" else None
             subject = penalty_subject_terms(question)
-            citations = validate_citations(draft, sources, constraint=constraint, subject=subject)
+            citations = validate_citations(draft, sources, subject=subject)
             break
-        except (ValidationError, LLMError) as exc:
+        except ValueError as exc:
             if trace:
                 if isinstance(exc, LLMError) and str(exc) == "unsupported_answer":
                     trace.stage = "claim_validation"
                 trace.emit(
                     "answer_rejected",
                     call=budget.calls,
-                    reason="invalid_answer_format"
-                    if isinstance(exc, ValidationError)
-                    else str(exc),
+                    reason="invalid_answer_format" if not isinstance(exc, LLMError) else str(exc),
                     retrying=not attempt and str(exc) != "unsupported_answer",
                 )
             if isinstance(exc, LLMError) and str(exc) == "unsupported_answer":
@@ -517,6 +396,13 @@ def generate_answer(budget, messages, sources, question, *, intent="FACT"):
                     ),
                 }
             ]
+    if intent == "ENUMERATION":
+        if draft.sufficient:
+            result, citations = review_enumeration(budget, draft, raw_claims, sources, question)
+            if not result.sufficient and trace:
+                trace.emit("answer_abstained", reason="no_verified_examples")
+            return result, citations
+        citations = []
     if draft.sufficient:
         cited_ids = {citation.source_id for claim in draft.claims for citation in claim.citations}
         review_messages = [

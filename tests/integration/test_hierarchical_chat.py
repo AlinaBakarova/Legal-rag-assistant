@@ -28,10 +28,23 @@ CORPUS = """ТЕСТОВАЯ ВЫМЫШЛЕННАЯ РЕДАКЦИЯ
 1. Регистрация выполняется в учебной системе.
 Глава 12. Тестовые нарушения ПДД
 Статья 12.1. Фиолетовая разметка
-1. За пересечение вымышленной фиолетовой разметки налагается штраф 15 000 рублей.
+1. За пересечение вымышленной фиолетовой разметки на граждан налагается штраф 15 000 рублей.
 Статья 12.2. Зелёная разметка
-1. За пересечение вымышленной зелёной разметки налагается штраф 10 000 рублей.
+1. За пересечение вымышленной зелёной разметки на граждан налагается штраф 10 000 рублей.
 """
+
+
+def enumeration_review(ordinal, **changes):
+    return {
+        "ordinal": ordinal,
+        "responsive": True,
+        "linked": True,
+        "offence": 0,
+        "conditions": 0,
+        "subject": 0,
+        "amount": 0,
+        **changes,
+    }
 
 
 class RoutedModel:
@@ -53,6 +66,16 @@ class RoutedModel:
             if plan.intent == "ANALYSIS":
                 plan.subqueries = ["Что регулирует статья 5.1?", "О чём статья 5.2?"]
             return Completion(plan.model_dump_json())
+        if kind == "EnumerationReview":
+            return Completion(
+                json.dumps(
+                    {
+                        "reviews": [
+                            enumeration_review(claim["ordinal"]) for claim in payload["claims"]
+                        ],
+                    }
+                )
+            )
         if kind == "SupportReview":
             return Completion('{"supported":true,"unsupported_claims":[]}')
         if kind == "GeneralAnswer":
@@ -232,3 +255,82 @@ def test_contiguous_cross_span_quote_links_each_original_span(hierarchy):
     assert len(citations) == 2
     assert citations[0]["span_id"] != citations[1]["span_id"]
     assert "\n".join(c["quote"] for c in citations) in CORPUS
+
+
+@pytest.mark.parametrize("accept_valid", [True, False], ids=["mixed", "none_verified"])
+def test_enum_publishes_only_independently_verified_examples(hierarchy, caplog, accept_valid):
+    _, chat, queue = hierarchy
+
+    class MixedModel(RoutedModel):
+        def complete(self, messages, schema, **kwargs):
+            kind = schema["title"]
+            if kind == "EnumerationDraft":
+                payload = json.loads(messages[1]["content"])
+                source = next(s for s in payload["sources"] if s.get("article") == "12.1")
+                quote = source["text"].strip()
+                offence, fine = quote.split(" на граждан ", 1)
+                proof = [
+                    {"source_id": source["source_id"], "quote": offence},
+                    {"source_id": source["source_id"], "quote": "на граждан " + fine},
+                ]
+                return Completion(
+                    json.dumps(
+                        {
+                            "sufficient": True,
+                            "limitations": [],
+                            "claims": [
+                                {
+                                    "text": quote,
+                                    "citations": [{**proof[0], "quote": "Выдуманная цитата."}],
+                                },
+                                {"text": quote, "citations": proof},
+                                {"text": "При снегопаде " + quote, "citations": proof},
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            if kind == "EnumerationReview":
+                payload = json.loads(messages[1]["content"])
+                assert [row["ordinal"] for row in payload["claims"]] == [1, 2]
+                return Completion(
+                    json.dumps(
+                        {
+                            # Reverse order to check correlation by ordinal, not list position.
+                            "reviews": [
+                                enumeration_review(2, conditions=None, subject=1, amount=1),
+                                enumeration_review(1, responsive=accept_valid, subject=1, amount=1),
+                            ],
+                        }
+                    )
+                )
+            return super().complete(messages, schema, **kwargs)
+
+    chat.generator = MixedModel()
+    with caplog.at_level("INFO", logger="legal_workspace.rag.trace"):
+        message = send(chat, queue, "Перечисли нарушения ПДД со штрафом больше 10 000 рублей")
+    events = [
+        json.loads(record.message)
+        for record in caplog.records
+        if record.name == "legal_workspace.rag.trace"
+    ]
+    outcomes = {
+        event["claim_ordinal"]: event for event in events if event["event"] == "claim_validation"
+    }
+    assert outcomes[0]["reasons"] == ["quote_not_verbatim"]
+    assert outcomes[2]["reasons"] == ["missing_conditions_evidence"]
+    assert "снегопаде" not in message["content"]
+    if accept_valid:
+        assert message["status"] == "completed"
+        assert len(json.loads(message["content"])) == 1
+        assert message["usage"]["enumeration_incomplete"] is True
+        assert outcomes[1]["status"] == "verified"
+        assert outcomes[1]["published_ordinal"] == 0
+        assert message["usage"]["enumeration_notice"] == "Перечень неполный"
+        assert [cite["claim_ordinal"] for cite in message["citations"]] == [0, 0]
+        assert chat.citation(message["citations"][0]["id"])["quote"] in CORPUS
+    else:
+        assert message["status"] == "insufficient"
+        assert message["citations"] == []
+        assert outcomes[1]["reasons"] == ["not_responsive"]
+        assert any(event.get("reason") == "no_verified_examples" for event in events)

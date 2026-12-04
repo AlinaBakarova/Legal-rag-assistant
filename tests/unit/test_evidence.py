@@ -63,7 +63,55 @@ def test_sanction_paragraph_alone_does_not_identify_the_offence():
         "влечет наложение административного штрафа на должностных лиц, "
         "ответственных за эксплуатацию транспортных средств, - от пятнадцати тысяч рублей"
     )
+    assert not quotes_offence(
+        "на должностных лиц, ответственных за эксплуатацию транспортных средств, "
+        "- от пятнадцати тысяч рублей"
+    )
     assert quotes_offence(
         "3. Установка на транспортном средстве заведомо подложных государственных "
         "регистрационных знаков"
     )
+
+
+@pytest.mark.parametrize("amount_quote", [None, "пятнадцати тысяч рублей"])
+def test_fine_for_another_subject_is_rejected_even_with_positive_review(amount_quote):
+    from legal_workspace.rag.enumeration import enumeration_reasons
+    from legal_workspace.rag.schemas import EnumerationClaimDraft, EnumerationClaimReview
+
+    rule = (
+        "За нарушение правил перевозки налагается административный штраф "
+        "на граждан в размере пяти тысяч рублей; "
+        "на должностных лиц в размере пятнадцати тысяч рублей."
+    )
+    claim = EnumerationClaimDraft.model_validate(
+        {
+            "text": "За нарушение правил перевозки на граждан налагается штраф 15 000 рублей.",
+            "citations": [
+                {"source_id": "S1", "quote": rule},
+                {"source_id": "S1", "quote": amount_quote or rule},
+            ],
+        }
+    )
+    review = EnumerationClaimReview.model_validate(
+        {
+            "ordinal": 0,
+            "responsive": True,
+            "linked": True,
+            "offence": 0,
+            "conditions": 0,
+            "subject": 0,
+            "amount": 1,
+        }
+    )
+    source = {
+        "text": rule,
+        "span_id": 1,
+        "start": 0,
+        "locator": {},
+        "document_id": "doc",
+        "parent_key": 1,
+    }
+    reasons = enumeration_reasons(
+        claim, {"S1": source}, review, fine=True, constraint=("больше", 10_000)
+    )
+    assert "amount_applies_to_different_subject" in reasons

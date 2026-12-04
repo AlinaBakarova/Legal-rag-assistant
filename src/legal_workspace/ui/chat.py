@@ -4,7 +4,7 @@ from nicegui import run, ui
 
 from legal_workspace.documents.service import DocumentService
 from legal_workspace.llm.ollama import LLMError
-from legal_workspace.rag.service import ChatService
+from legal_workspace.rag.service import INCOMPLETE_ENUMERATION, ChatService
 from legal_workspace.ui.documents import log_failure
 
 LOCATORS = {
@@ -232,9 +232,11 @@ def chat_panel(database):
                                 )
                             elif message.get("route") in {None, "RESOURCE"}:
                                 if message["usage"].get("enumeration_incomplete"):
-                                    ui.label("Список может быть неполным.").classes(
-                                        "text-xs text-amber-900"
-                                    )
+                                    ui.label(
+                                        message["usage"].get(
+                                            "enumeration_notice", INCOMPLETE_ENUMERATION
+                                        )
+                                    ).classes("text-xs text-amber-900")
                                 ui.label("Применимость норм требует проверки.").classes(
                                     "text-xs muted"
                                 )

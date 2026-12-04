@@ -32,6 +32,7 @@ from legal_workspace.retrieval.service import SearchService
 
 logger = logging.getLogger(__name__)
 TERMINAL = {"completed", "insufficient", "failed", "removed", "cancelled"}
+INCOMPLETE_ENUMERATION = "Перечень неполный"
 INSUFFICIENT = (
     "В доступных источниках недостаточно информации для обоснованного "
     "ответа. Уточните вопрос или добавьте документы."
@@ -579,6 +580,7 @@ class ChatService:
                 status = "completed" if draft.sufficient else "insufficient"
                 if plan.intent == "ENUMERATION" and draft.sufficient:
                     coverage["enumeration_incomplete"] = True
+                    coverage["enumeration_notice"] = INCOMPLETE_ENUMERATION
             else:
                 content, status, citations = INSUFFICIENT, "insufficient", []
             if status == "insufficient":
